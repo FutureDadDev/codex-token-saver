@@ -59,7 +59,7 @@ Illustrative routing decisions (actual model IDs and supported efforts depend on
 
 | Your request | Route | Why |
 |---|---|---|
-| `Palitan mo yung text ng title` | Low | Explicit bounded text edit |
+| `Change the title text` | Low | Explicit bounded text edit |
 | `Change the button color to blue` | Low | Small presentation change |
 | `Add animation to the overlay` | Medium | Implementation work |
 | `Fix a rendering bug` | Medium | Debugging work |
