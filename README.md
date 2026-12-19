@@ -1,8 +1,8 @@
-# Codex Token Saver v0.2.0-beta
+# Codex Token Saver v0.3.0-beta
 
 **Code smarter. Spend fewer tokens.**
 
-Maintained by [FutureDadDev](https://github.com/FutureDadDev). Experimental beta; live compatibility and token savings are not yet verified.
+Maintained by [FutureDadDev](https://github.com/FutureDadDev). Experimental test patch. See the [validation results and limitations](PROJECT_STATUS.md) and [testing guide](V0.3.0-TESTING.md).
 
 Independent local Python 3.10+ client for Codex app-server. It chooses the model and reasoning effort **before** each user turn, using local rules (no inference call for routing). Codex itself still consumes your normal applicable usage. No external Python packages. Not an official OpenAI product; no installation or modification of Codex itself is performed.
 
@@ -18,9 +18,9 @@ The router is a separate client, not an extension that intercepts the official C
 
 ```mermaid
 flowchart TD
-    A[User request or CLI command] --> B{Explicit local replacement?}
+    A[User request or CLI command] --> B{Opted-in exact local replacement?}
     B -->|Yes| C[Validate file and unique match]
-    C --> D{Explicit apply and write flags?}
+    C --> D{Write authorized for this mode?}
     D -->|No| E[Report preview status]
     D -->|Yes| F[Perform local replacement and log action]
     B -->|No| G[Local rule-based classifier]
@@ -41,7 +41,7 @@ flowchart TD
 
 1. **Receive a request.** The terminal accepts natural-language prompts in English or Taglish, or explicit CLI commands. An explicit `--replace` operation takes a separate deterministic path without starting Codex.
 2. **Classify locally.** Regular expressions check the wording for sensitive operations, broad scope, visual analysis, implementation, simple edits and follow-ups. Risk and broad-scope checks come first. Unknown tasks normally use the medium tier. This classifier is heuristic, not an AI assessment of the actual codebase; it can misclassify requests.
-3. **Choose a model and effort.** At session startup, the client queries `model/list`. For each turn it matches the selected tier against the ordered candidates in `config.json`, filters for availability and relevant capabilities, and chooses a supported reasoning effort. If no configured compatible model exists, it stops with an error rather than silently using an arbitrary model. The bundled model IDs are preferences, not a guarantee of account access or comparative price.
+3. **Choose a model and effort.** The client queries `model/list`, checks eligibility and applies the routing policy. If configured candidates are unavailable, it tries the catalog's compatible default, then stops with an error if there is no match.
 4. **Preserve the session.** The first AI request creates a Codex thread with `thread/start`. Later requests reuse the same thread ID and specify the chosen model and effort through `turn/start`. This lets a later turn use a different model without deliberately discarding the existing conversation. Codex manages its own context; the router does not guarantee that every prior token is retained or eliminate the cost of long histories. `/new` explicitly begins an unrelated thread, and `--resume` reopens a known thread.
 5. **Execute within the selected permissions.** The router requests read-only mode by default. `--write` permits workspace edits using Codex's workspace-write sandbox. Server approval requests are denied, not automatically granted. The explicit local replacement path is outside that sandbox and has its own validation rules.
 6. **Monitor and record.** The client streams the response, observes completion and usage events, and records metadata to `logs/usage.jsonl`. An optional `--token-limit` requests interruption after an observed usage threshold; it cannot guarantee a hard spending cap.
@@ -59,7 +59,7 @@ Illustrative routing decisions (actual model IDs and supported efforts depend on
 
 | Your request | Route | Why |
 |---|---|---|
-| `Change the title text` | Low | Explicit bounded text edit |
+| `Palitan mo yung text ng title` | Low | Explicit bounded text edit |
 | `Change the button color to blue` | Low | Small presentation change |
 | `Add animation to the overlay` | Medium | Implementation work |
 | `Fix a rendering bug` | Medium | Debugging work |
@@ -109,13 +109,13 @@ A smaller model does not automatically consume fewer total tokens or subscriptio
 
 ### What happens when something goes wrong?
 
-- **Model unavailable:** the router tries the remaining configured candidates for that tier, based on the catalog and capability checks. If none qualifies, it reports an error. This is selection-time fallback, not automatic retry after a server execution failure.
+- **Model unavailable.** The router tries configured candidates and then the advertised default, subject to capability checks. Selection happens before execution. Failed writes are never retried automatically.
 - **Unexpected complexity:** a model can request escalation using the marker. Automatic escalation is optional, read-only and bounded to one follow-up; otherwise you choose a stronger route yourself, for example `/high Investigate the previous issue`.
 - **Sensitive or broad request:** the high-tier risk floor overrides a lower manual tier. The router does not guarantee that its keyword rules catch every sensitive operation.
 - **Usage threshold:** when the server reports an eligible threshold crossing, the router requests an interruption. Late or missing telemetry can prevent timely interruption.
 - **Interrupted or failed write:** inspect the workspace and Git diff before retrying. No automatic rollback or replay is provided.
 
-The current V2 is a working local prototype with automated and simulated tests, not a proven live cost optimizer. Native desktop integration, learned routing, automatic context compaction, quota-aware routing and automatic quality verification remain future work.
+The current beta has offline regression tests and an opt-in live routing benchmark with exact answer checks. Native desktop integration, learned routing, automatic context compaction and quota-aware routing remain future work.
 
 ## Quick start (Windows PowerShell)
 
@@ -146,7 +146,11 @@ py -3 router.py --workspace "D:\YourProject" --write
 | medium | GPT-6.2 Sol / medium | Feature work, ordinary bugs, ambiguous scope |
 | high | GPT-6.3 Astra / high | Security, broad scope, complex problems |
 
-`config.json` contains ordered candidate model IDs and desired effort. `--models` shows the live catalog; edit candidates if names differ. Availability, access and quota vary. No silent unconfigured model choice. High risk overrides lower manual routing, and high tier refuses models without supported high effort. Unknown tasks normally use medium. The regex heuristic is conservative but imperfect; model capability and actual costs are not measured by routing alone. A small edit in a long conversation can still consume substantial context. A short risky request can be expensive, for good reason.
+`config.json` lists ordered candidates and desired effort. Inspect account availability with `--models`. High risk overrides lower manual tiers and requires high or stronger effort. Unknown tasks normally use medium. Classification is heuristic.
+
+The default `--routing adaptive` keeps the previous successful model for automatic low, medium or visual turns when explicitly eligible for the tier, exact effort and attachment. High-risk requests, manual overrides and `--routing preferred` use preference order. A new or resumed thread starts without a retained model.
+
+For self-contained text work, `--limited-tools` requests a fresh read-only thread with shell, local image viewing, app integrations, automatic skill MCP installation and web search disabled. It rejects `--write`, `--resume` and `--image`. Independently configured MCP servers and other tools may remain available. See [Codex configuration](https://developers.openai.com/codex/config-reference/). Use `--ephemeral` for fresh threads without saved Codex session history. Router usage logs still apply.
 
 Interactive commands: `/low <prompt>`, `/visual <prompt>`, `/medium <prompt>`, `/high <prompt>`; `/new` starts a fresh thread, `/quit` exits. For a single prompt, append a quoted prompt. Resume with the explicitly printed thread ID:
 
@@ -166,7 +170,9 @@ py -3 router.py --workspace "D:\YourProject" --replace README.md "Old Title" "Ne
 py -3 router.py --workspace "D:\YourProject" --replace README.md "Old Title" "New Title" --write --apply-local
 ```
 
-The route requires a single unique match and UTF-8 `.md`, `.txt` or `.rst` document, max 2 MB. Rejects paths outside the workspace, hidden components, known agent/security instruction files, symlinks/reparse points/hardlinks, code files and duplicates. Preserves line endings and uses a same-directory atomic replace with a concurrent-change check. It does not preserve every platform-specific metadata/ACL/stream and cannot guarantee safety against hostile concurrent filesystem changes. Only use for trusted ordinary docs and review the diff. This direct explicit operation is outside the Codex sandbox and doesn't read repo instructions; you are responsible for following them. Natural-language editing still goes through Codex. No silent bypass or implicit local file writes. No prompt/old/new contents are written in the router log; command-line shell history may still contain your arguments, so do not put secrets in them.
+The route requires a unique match in an ordinary UTF-8 `.md`, `.txt` or `.rst` document up to 2 MB. It rejects traversal, dot-prefixed paths, known agent and security instruction files, links, reparse points and duplicate matches. A same-directory atomic replacement checks for concurrent changes. Platform metadata, ACLs and streams may change. Use only trusted files, follow project instructions and review the diff. Local edits operate outside the Codex sandbox. Shell history may retain arguments, so keep secrets out of them.
+
+For a single quoted command, `--auto-local` recognizes `Replace "OLD" with "NEW" in "FILE"` and `Change "OLD" to "NEW" in "FILE"`. Preview first with `--dry-run`. Adding `--write` without `--dry-run` applies a recognized edit. **Other prompts can reach Codex**, including when quotes are lost or when using tier overrides, attachments or resume. Use `--replace` for a guaranteed local-only operation. See the [PowerShell examples](V0.3.0-TESTING.md).
 
 ## Bounded escalation and budget
 
@@ -197,7 +203,9 @@ py -3 router.py --dry-run "Fix authentication and RLS security"
 py -3 router.py --dry-run "Change button text to Save"
 ```
 
-30 automated tests pass in the development environment: classifier, risk floors, catalog fallback, capability filtering, explicit local replacement/path safeguards, delta accounting, mock RPC, budget cancellation and escalation marker. Includes a real local subprocess transport test against a fake JSONL server. **No authenticated Codex app-server, Windows, real model execution, subscription credit comparison or savings benchmark has been run.** Validate on a disposable Git checkout before production.
+The offline suite covers local safety, classification, model fallback, interactive routing, telemetry and benchmark checks. [Authenticated smoke tests](PROJECT_STATUS.md) found lower total tokens and higher non-cached input with adaptive routing on one synthetic workload. The [testing guide](V0.3.0-TESTING.md) explains how to repeat it.
+
+`--stats` also reports last-call input peaks, the largest observed change between adjacent samples in the same thread and peak input as a percentage of the reported window. At 80% the client suggests starting unrelated work in a fresh thread. It never resets or compacts automatically.
 
 To compare fixed-model vs adaptive:
 1. Choose 20–50 representative tasks and record an expected result/acceptance test for each (copy edits, small bug fixes, screenshot analysis, complex work).
@@ -212,7 +220,7 @@ Copy `.agents/skills/token-efficient-work/SKILL.md` into a target project's skil
 
 ## Future work (not implemented)
 
-Real quality/cost benchmark harness with scored tasks, learned project-specific routing calibrated on verified outcomes, controlled context compaction with acceptance checks, safe structured tool-local transforms for code via AST, richer quota-aware decisions, audit UI, and a native-feeling independent GUI client. Avoid speculative cache reuse or mandatory second-model review for every tiny task. Do not auto-edit generated or sensitive files simply to save tokens.
+Representative coding benchmarks with scored tasks, learned project-specific routing calibrated on verified outcomes, controlled context compaction with acceptance checks, safe structured transforms for code via AST, richer quota-aware decisions and an independent GUI client.
 
 Official references:
 - https://developers.openai.com/codex/app-server
@@ -221,4 +229,4 @@ Official references:
 
 ## License and support
 
-Licensed under [GNU AGPL v3.0](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). If this project is useful to you, consider supporting its maintenance via GitHub Sponsors once the maintainer’s profile is live.
+The repository [LICENSE](LICENSE) contains GNU GPL v3. The earlier README named AGPL v3. Maintainer confirmation is pending before release. See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). If this project is useful to you, consider supporting its maintenance via GitHub Sponsors once the maintainer’s profile is live.

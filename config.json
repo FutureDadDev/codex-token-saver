@@ -1,8 +1,44 @@
 {
   "tiers": {
-    "low": {"models": ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"], "effort": "low"},
-    "visual": {"models": ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-astra"], "effort": "medium"},
-    "medium": {"models": ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-astra"], "effort": "medium"},
-    "high": {"models": ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"], "effort": "high"}
+    "low": {
+      "models": [
+        "gpt-6-luna",
+        "gpt-6.1-terra",
+        "gpt-6.2-sol",
+        "gpt-5.6-luna"
+      ],
+      "effort": "low"
+    },
+    "visual": {
+      "models": [
+        "gpt-6.1-terra",
+        "gpt-6.2-sol",
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6-luna",
+        "gpt-5.6-luna"
+      ],
+      "effort": "medium"
+    },
+    "medium": {
+      "models": [
+        "gpt-6.2-sol",
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6-luna",
+        "gpt-5.6-luna"
+      ],
+      "effort": "medium"
+    },
+    "high": {
+      "models": [
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6-luna",
+        "gpt-5.6-luna"
+      ],
+      "effort": "high"
+    }
   }
 }

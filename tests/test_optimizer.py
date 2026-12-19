@@ -49,6 +49,14 @@ class OptimizerTests(unittest.TestCase):
         p=self.root/'usage.jsonl'; rows=[{'turn':'a','requested_model':'x','usage_delta':{'totalTokens':40}}, {'turn':'b','requested_model':'x','usage_delta':{'totalTokens':70}}, {'turn':'c','requested_model':'y','usage_delta':None},{'engine':'local','status':'applied'}]
         p.write_text('\n'.join(map(json.dumps,rows)))
         r=summarize(p); self.assertEqual(r['observed_tokens'],110);self.assertEqual(r['unknown_usage_turns'],1);self.assertEqual(r['local_actions'],1)
+    def test_token_breakdown(self):
+        p=self.root/'usage.jsonl'
+        rows=[{'turn':'a','usage_delta':{'totalTokens':100,'inputTokens':90,'cachedInputTokens':70,'outputTokens':10,'reasoningOutputTokens':3}}, {'turn':'b','usage_delta':{'totalTokens':20}}, {'turn':'c','usage_delta':None}]
+        p.write_text('\n'.join(map(json.dumps,rows)))
+        result=summarize(p)
+        self.assertEqual(result['observed_tokens'],120)
+        self.assertEqual(result['token_breakdown']['cachedInputTokens'],{'observed':70,'turns_with_data':1})
+        self.assertEqual(result['token_breakdown']['reasoningOutputTokens'],{'observed':3,'turns_with_data':1})
     def test_visual(self):
         self.assertEqual(classify('Analyze the screenshot')[0],'visual')
         self.assertEqual(classify('Build a page from the mockup')[0],'medium')

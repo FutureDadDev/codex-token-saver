@@ -34,6 +34,25 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(choose('low',CONFIG,[model('gpt-6.2-sol',['medium'],'medium')]),('gpt-6.2-sol','medium'))
     def test_no_model(self):
         with self.assertRaises(RuntimeError): choose('high',CONFIG,[model('gpt-6-luna',['low'],'low')])
+    def test_luna_only_live_catalog_routes(self):
+        luna={**model('gpt-6-luna',['low','medium','high','xhigh','max'],'medium'), 'inputModalities':['text','image'], 'isDefault':True}
+        legacy={**luna, 'model':'gpt-5.6-luna','isDefault':False}
+        for tier,effort in [('low','low'),('medium','medium'),('visual','medium'),('high','high')]:
+            with self.subTest(tier=tier):
+                self.assertEqual(choose(tier,CONFIG,[luna,legacy],image=tier=='visual'),('gpt-6-luna',effort))
+    def test_legacy_only_catalog(self):
+        self.assertEqual(choose('medium',CONFIG,[model('gpt-5.6-luna',['medium'],'medium')]),('gpt-5.6-luna','medium'))
+    def test_default_model_fallback(self):
+        m={**model('future-model',['low','medium','high'],'medium'),'isDefault':True,'inputModalities':['text','image']}
+        self.assertEqual(choose('high',CONFIG,[m]),('future-model','high'))
+        self.assertEqual(choose('visual',CONFIG,[m],image=True),('future-model','medium'))
+    def test_default_incompatible_or_hidden(self):
+        m={**model('future-model',['low'],'low'),'isDefault':True,'inputModalities':['text']}
+        with self.assertRaises(RuntimeError): choose('high',CONFIG,[m])
+        with self.assertRaises(RuntimeError): choose('visual',CONFIG,[m],image=True)
+        with self.assertRaises(RuntimeError): choose('low',CONFIG,[{**m,'hidden':True}])
+    def test_high_max_effort(self):
+        self.assertEqual(choose('high',CONFIG,[model('gpt-6-luna',['max'],'max')]),('gpt-6-luna','max'))
     def test_rpc_queue_and_denial(self):
         stream = [{'method':'item/commandExecution/requestApproval','id':99,'params':{}},{'method':'turn/started','params':{}},{'id':1,'result':{'ok':True}}]
         proc = SimpleNamespace(stdin=io.StringIO(),stdout=io.StringIO('\n'.join(map(json.dumps,stream))+'\n'))

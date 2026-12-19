@@ -8,12 +8,15 @@ import sys
 import time
 import queue
 import threading
-from optimizer import replace_exact, delta_usage, totals, ZERO, summarize
+from optimizer import replace_exact, parse_local_request, delta_usage, totals, ZERO, summarize, context_sample
 from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 TIERS = ('low', 'visual', 'medium', 'high')
+INPUT_PROMPT = '\nYou (/quit, /new, /low, /visual, /medium, /high): '
+LIMITED_CONFIG = {'features.shell_tool':False, 'features.view_image':False, 'features.apps':False,
+                  'features.skill_mcp_dependency_install':False, 'web_search':'disabled'}
 VISION = re.compile(r'\b(screenshot|mockup|image analysis|visual analysis|analy[sz]e (?:the |this )?(?:image|photo|screenshot)|larawan)\b', re.I)
 ESCALATE = '[ROUTER:ESCALATE]'
 POLICY = 'Keep the task narrowly scoped; follow project instructions and verify proportionately. If complexity exceeds the selected route, stop before widening scope and end the final answer with [ROUTER:ESCALATE] on its own line. Do not retry or switch models yourself.'
@@ -55,10 +58,19 @@ def route(prompt, previous=None, override=None, image=False):
         return 'visual', 'image attachment'
     return tier, reason
 
-def choose(tier, config, catalog, image=False):
+def choose(tier, config, catalog, image=False, *, current=None, sticky=False):
     available = {m['model']: m for m in catalog if m.get('model') and not m.get('hidden') and 'text' in m.get('inputModalities', ['text','image'])}
     rule = config['tiers'][tier]
-    for name in rule['models']:
+    # Configured preferences first; then the account's advertised default.
+    candidates = list(dict.fromkeys([*rule['models'], *[name for name, m in available.items() if m.get('isDefault') is True]]))
+    # Retain only an explicitly eligible model with the exact requested effort.
+    # High-risk tasks and explicit manual overrides use preferred ordering.
+    if sticky and tier != 'high' and current in rule['models'] and current in available:
+        m = available[current]
+        efforts = {x.get('reasoningEffort') for x in m.get('supportedReasoningEfforts', [])}
+        if rule['effort'] in efforts and (not image or 'image' in m.get('inputModalities', [])):
+            return current, rule['effort']
+    for name in candidates:
         if name not in available:
             continue
         model = available[name]
@@ -70,12 +82,14 @@ def choose(tier, config, catalog, image=False):
             effort = model.get('defaultReasoningEffort')
         if effort is not None and effort not in supported and supported:
             effort = supported[0]
-        if tier == 'high' and effort not in ('high','xhigh','extraHigh'):
+        if tier == 'high' and effort not in ('high','xhigh','extraHigh','max'):
             if 'high' in supported: effort='high'
             elif 'xhigh' in supported: effort='xhigh'
+            elif 'extraHigh' in supported: effort='extraHigh'
+            elif 'max' in supported: effort='max'
             else: continue
         return name, effort
-    raise RuntimeError(f'No configured {tier} model in Codex catalog. Check --models and edit config.json.')
+    raise RuntimeError(f'No compatible configured or default {tier} model in Codex catalog. Check --models and edit config.json.')
 
 class Rpc:
     def __init__(self, process):
@@ -126,7 +140,7 @@ class Rpc:
     def event(self, timeout=180):
         return self.pending.pop(0) if self.pending else self.read(timeout)
     def initialize(self):
-        self.call('initialize', {'clientInfo': {'name':'codex_token_saver','title':'Codex Token Saver','version':'0.2.0-beta'}})
+        self.call('initialize', {'clientInfo': {'name':'codex_token_saver','title':'Codex Token Saver','version':'0.3.0-beta'}})
         self.send({'method':'initialized','params':{}})
     def models(self):
         catalog, cursor = [], None
@@ -172,7 +186,7 @@ def run_turn(rpc, thread, prompt, model, effort, workspace, write=False, *, imag
             item=p['item']
             if item.get('id') not in streamed: print(item.get('text',''), flush=True)
             if item.get('phase') in (None,'final_answer'): last_answer=item.get('text','')
-        elif method in ('item/started','item/completed') and p.get('item',{}).get('type') in ('commandExecution','fileChange','mcpToolCall','dynamicToolCall','collabToolCall'):
+        elif method in ('item/started','item/completed') and p.get('item',{}).get('type') in ('commandExecution','fileChange','mcpToolCall','dynamicToolCall','collabToolCall','collabAgentToolCall','webSearch','imageView','imageGeneration'):
             tool_seen=True
         elif method == 'thread/tokenUsage/updated':
             usage = p.get('tokenUsage')
@@ -190,6 +204,9 @@ def run_turn(rpc, thread, prompt, model, effort, workspace, write=False, *, imag
             result = p['turn']
             if result.get('status') != 'completed':
                 print(f"[router] Turn {result.get('status')}: {result.get('error')}", file=sys.stderr)
+            size, percent = context_sample(usage)
+            if percent is not None and percent >= 80:
+                print(f'[router] Last input used {size} tokens ({percent}% of context window). Consider /new for unrelated work.',file=sys.stderr)
             return {'turn':turn,'status':result.get('status'),'reported_model':actual_model,'token_usage':usage,'usage_delta':delta_usage(usage,baseline),'duration_seconds':round(time.monotonic()-started,3),'escalate':last_answer.rstrip().split('\n')[-1]==ESCALATE,'tool_seen':tool_seen,'budget_interrupt_requested':interrupt_sent}
 
 def main():
@@ -203,8 +220,12 @@ def main():
     parser.add_argument('--models', action='store_true')
     parser.add_argument('--replace', nargs=3, metavar=('FILE','OLD','NEW'), help='Local exact replacement; preview by default')
     parser.add_argument('--apply-local', action='store_true', help='Apply exact replacement (also requires --write)')
+    parser.add_argument('--routing', choices=('adaptive','preferred'), default='adaptive', help='Retain an eligible current model, or always follow tier preferences')
+    parser.add_argument('--auto-local', action='store_true', help='Recognize exact quoted replacements; preview unless --write; no inference on matching requests')
     parser.add_argument('--stats', action='store_true', help='Summarize observed log usage without Codex')
     parser.add_argument('--resume', help='Explicit saved Codex thread ID')
+    parser.add_argument('--limited-tools', action='store_true', help='Fresh read-only thread requesting disabled shell, image viewer, apps, skill MCP installation and web search')
+    parser.add_argument('--ephemeral', action='store_true', help='Start fresh threads without saving Codex session history')
     parser.add_argument('--image', type=Path, help='Local image attachment for one-shot prompt')
     parser.add_argument('--token-limit', type=int, default=0, help='Best-effort per-turn observed token threshold; not a hard cap')
     parser.add_argument('--auto-escalate', action='store_true', help='One higher-tier follow-up only in read-only mode with no observed execution tools')
@@ -215,6 +236,9 @@ def main():
     if args.stats:
         print(json.dumps(summarize(args.log),indent=2)); return 0
     if args.token_limit<0 or args.idle_timeout<=0: parser.error('Invalid threshold or timeout')
+    if args.limited_tools and (args.write or args.image or args.resume):
+        parser.error('--limited-tools requires a fresh, read-only text session')
+    if args.ephemeral and args.resume: parser.error('--ephemeral cannot resume a thread')
     if args.auto_escalate and (args.write or args.no_guidance): parser.error('Auto escalation requires read-only mode and routing guidance')
     if args.apply_local and (not args.replace or not args.write or args.dry_run): parser.error('--apply-local requires --replace and --write, without --dry-run')
     if args.replace:
@@ -223,6 +247,13 @@ def main():
         print(json.dumps(record,indent=2))
         if args.apply_local: append_log(args.log,{k:v for k,v in record.items() if k!='path'})
         return 0
+    if args.auto_local and args.prompt and not args.image and not args.resume and not args.models and not args.tier:
+        local = parse_local_request(args.prompt)
+        if local is not None:
+            record = replace_exact(args.workspace, *local, apply=args.write and not args.dry_run)
+            print(json.dumps(record,indent=2))
+            if record['status']=='applied': append_log(args.log,{k:v for k,v in record.items() if k!='path'})
+            return 0
     if args.image:
         if not args.prompt: parser.error('--image requires a one-shot prompt')
         args.image=args.image.resolve(strict=True)
@@ -249,6 +280,7 @@ def main():
             print(json.dumps(catalog, indent=2))
             return 0
         thread, previous, baseline = None, None, ZERO.copy()
+        current_model = None
         if args.resume:
             result=rpc.call('thread/resume',{'threadId':args.resume,'excludeTurns':True,'cwd':str(workspace),'approvalPolicy':'never','sandbox':'workspace-write' if args.write else 'read-only'})
             thread=result['thread']['id']; previous='high'; baseline=None
@@ -258,7 +290,7 @@ def main():
                 prompt = args.prompt
             else:
                 try:
-                    prompt = input('\nYou (/quit, /new, /low, /visual, /medium, /high): ').strip()
+                    prompt = input(INPUT_PROMPT).strip()
                 except EOFError:
                     break
                 if prompt == '/quit':
@@ -267,6 +299,7 @@ def main():
                     continue
                 if prompt == '/new':
                     thread, previous, baseline = None, None, ZERO.copy()
+                    current_model = None
                     print('[router] Next message starts a new thread.')
                     continue
             override = args.tier
@@ -274,15 +307,29 @@ def main():
             if match:
                 override, prompt = match.groups()
             tier, reason = route(prompt,previous,override,image=bool(args.image))
-            model, effort = choose(tier, config, catalog, image=bool(args.image))
+            preferred_model, preferred_effort = choose(tier, config, catalog, image=bool(args.image))
+            model, effort = choose(tier, config, catalog, image=bool(args.image), current=current_model, sticky=args.routing=='adaptive' and not override)
+            retained = current_model is not None and model == current_model and model != preferred_model
+            if retained:
+                print(f'[router] Retaining {model}; preferred {preferred_model} not required by routing policy.',file=sys.stderr)
+            elif model != config['tiers'][tier]['models'][0]:
+                print(f'[router] Fallback: preferred {config["tiers"][tier]["models"][0]} unavailable or incompatible; using {model}.', file=sys.stderr)
             print(f'[router] {tier.upper()} | {model} | {effort or "default"} | {reason}',file=sys.stderr)
             if thread is None:
-                result = rpc.call('thread/start', {'model':model,'cwd':str(workspace),'approvalPolicy':'never','sandbox':'workspace-write' if args.write else 'read-only'})
+                params = {'model':model,'cwd':str(workspace),'approvalPolicy':'never','sandbox':'workspace-write' if args.write else 'read-only'}
+                if args.limited_tools: params['config'] = LIMITED_CONFIG.copy()
+                if args.ephemeral: params['ephemeral'] = True
+                result = rpc.call('thread/start', params)
+                if args.limited_tools and result.get('sandbox',{}).get('type') != 'readOnly':
+                    raise RuntimeError('Expected a read-only sandbox for limited tools.')
+                if args.ephemeral and not result['thread'].get('ephemeral'):
+                    raise RuntimeError('App-server did not confirm an ephemeral thread.')
                 thread = result['thread']['id']
                 print(f'[router] Thread ID: {thread}',file=sys.stderr)
             if args.token_limit and baseline is None: print('[router] Token threshold unavailable until a usage baseline is observed.',file=sys.stderr)
             record = run_turn(rpc, thread, prompt, model, effort, workspace, args.write, image=args.image, baseline=baseline, limit=args.token_limit, guidance=not args.no_guidance,idle_timeout=args.idle_timeout)
-            append_log(args.log, {'thread':thread,'tier':tier,'reason':reason,'requested_model':model,'effort':effort, **record})
+            metadata = {'thread':thread,'routing_policy':args.routing,'limited_tools':args.limited_tools,'ephemeral':args.ephemeral}
+            append_log(args.log, {**metadata,'tier':tier,'reason':reason,'requested_model':model,'effort':effort,'retained_over_preference':retained, **record})
             baseline=totals(record['token_usage']) or None
             if record['usage_delta'] is None: print('[router] Turn usage delta unavailable; not counted as zero.',file=sys.stderr)
             if record['escalate'] and record['status']=='completed':
@@ -292,13 +339,14 @@ def main():
                     if (new_model,new_effort)!=(model,effort):
                         print(f'[router] Escalating once to {new_model} ({new_effort})',file=sys.stderr)
                         record=run_turn(rpc,thread,'Continue the previous request using the discovered context. Do not replay tool actions.',new_model,new_effort,workspace,baseline=baseline,guidance=True,idle_timeout=args.idle_timeout)
-                        append_log(args.log,{'thread':thread,'tier':higher,'reason':'bounded escalation','requested_model':new_model,'effort':new_effort,**record})
+                        append_log(args.log,{**metadata,'tier':higher,'reason':'bounded escalation','requested_model':new_model,'effort':new_effort,'retained_over_preference':False,**record})
                         baseline=totals(record['token_usage']) or None; tier=higher
                 if record['escalate']: print('[router] Stronger route requested. Inspect state before sending a higher-tier follow-up.',file=sys.stderr)
             if record['status'] != 'completed':
                 print('[router] No automatic replay: inspect any partial changes before retrying.',file=sys.stderr)
                 if args.prompt is not None:
                     return 1
+            current_model = record.get('reported_model') if record['status']=='completed' else None
             previous = tier
             if args.prompt is not None:
                 break
